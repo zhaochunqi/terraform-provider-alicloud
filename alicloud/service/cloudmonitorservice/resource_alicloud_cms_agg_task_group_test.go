@@ -8,6 +8,7 @@ import (
 	"github.com/aliyun/terraform-provider-alicloud/alicloud/acctest"
 	"github.com/aliyun/terraform-provider-alicloud/alicloud/client"
 	"github.com/aliyun/terraform-provider-alicloud/alicloud/service/cloudmonitorservice"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	tfacctest "github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
@@ -301,6 +302,74 @@ resource "alicloud_cms_prometheus_instance" "default" {
   workspace                = alicloud_cms_workspace.default.id
 }
 `, name)
+}
+
+// TestUnitCmsAggTaskGroupConfigDiffSuppress covers agg_task_group_config diff
+// suppression: only semantically equivalent YAML may be suppressed. A configured
+// cron_expr must not swallow real YAML changes on an existing resource.
+func TestUnitCmsAggTaskGroupConfigDiffSuppress(t *testing.T) {
+	registered := unitTestProviderResources()["alicloud_cms_agg_task_group"]
+	if registered == nil {
+		t.Fatal("alicloud_cms_agg_task_group is not declared in cloudmonitorservice.ServicePackage")
+	}
+	suppress := registered.Schema["agg_task_group_config"].DiffSuppressFunc
+	if suppress == nil {
+		t.Fatal("agg_task_group_config has no DiffSuppressFunc")
+	}
+
+	yaml60 := "groups:\n- name: \"node.rules\"\n  interval: \"60s\"\n  rules:\n  - record: \"node_namespace_pod:kube_pod_info:\"\n    expr: \"max(kube_pod_info) by (node)\"\n"
+	yaml80 := "groups:\n- name: \"node.rules\"\n  interval: \"80s\"\n  rules:\n  - record: \"node_namespace_pod:kube_pod_info:\"\n    expr: \"max(kube_pod_info) by (node)\"\n"
+	yaml60Reordered := "groups:\n- rules:\n  - expr: \"max(kube_pod_info) by (node)\"\n    record: \"node_namespace_pod:kube_pod_info:\"\n  interval: \"60s\"\n  name: \"node.rules\"\n"
+
+	cases := []struct {
+		name     string
+		cronExpr string
+		old      string
+		new      string
+		want     bool
+	}{
+		{
+			name: "equivalent YAML is suppressed",
+			old:  yaml60,
+			new:  yaml60Reordered,
+			want: true,
+		},
+		{
+			name: "changed YAML is not suppressed",
+			old:  yaml60,
+			new:  yaml80,
+			want: false,
+		},
+		{
+			name:     "equivalent YAML with cron_expr is still suppressed",
+			cronExpr: "0/1 * * * *",
+			old:      yaml60,
+			new:      yaml60Reordered,
+			want:     true,
+		},
+		{
+			name:     "changed YAML with cron_expr is not suppressed",
+			cronExpr: "0/1 * * * *",
+			old:      yaml60,
+			new:      yaml80,
+			want:     false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := schema.TestResourceDataRaw(t, registered.Schema, map[string]interface{}{
+				"agg_task_group_config": yaml60,
+				"agg_task_group_name":   "test-group",
+				"cron_expr":             tc.cronExpr,
+			})
+			d.SetId("cms-prom-1:agg-group-1")
+
+			if got := suppress("agg_task_group_config", tc.old, tc.new, d); got != tc.want {
+				t.Errorf("DiffSuppressFunc(agg_task_group_config, %q, %q) = %v, want %v", tc.old, tc.new, got, tc.want)
+			}
+		})
+	}
 }
 
 // Test Cms AggTaskGroup. <<< Resource test cases, automatically generated.
