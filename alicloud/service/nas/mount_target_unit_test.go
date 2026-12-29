@@ -1,6 +1,7 @@
 package nas
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"reflect"
@@ -391,6 +392,110 @@ func TestUnitAlicloudNASMountTarget(t *testing.T) {
 		patcheDorequest.Reset()
 		assert.NotNil(t, err)
 	})
+}
+
+func stateFromNetworkType(networkType string) *terraform.InstanceState {
+	return &terraform.InstanceState{
+		ID: "fs-test:mt-test",
+		Attributes: map[string]string{
+			"id":             "fs-test:mt-test",
+			"file_system_id": "fs-test",
+			"network_type":   networkType,
+		},
+	}
+}
+
+// TestUnitAlicloudNASMountTargetNetworkTypeNormalization verifies network_type
+// casing is normalized so ForceNew does not replace the mount target.
+func TestUnitAlicloudNASMountTargetNetworkTypeNormalization(t *testing.T) {
+	for input, want := range map[string]string{
+		"VPC":       "Vpc",
+		"vpc":       "Vpc",
+		" Vpc ":     "Vpc",
+		"CLASSIC":   "Classic",
+		"classic":   "Classic",
+		" VpcPeer ": "VpcPeer",
+		"ClassicV2": "ClassicV2",
+		"":          "",
+	} {
+		if got := normalizeNasNetworkType(input); got != want {
+			t.Errorf("normalizeNasNetworkType(%q) = %q, want %q", input, got, want)
+		}
+	}
+
+	resourceSchema := resourceAliCloudNasMountTarget()
+	stateFunc := resourceSchema.Schema["network_type"].StateFunc
+	if stateFunc == nil {
+		t.Fatal("network_type must define a StateFunc")
+	}
+	if got := stateFunc("VPC"); got != "Vpc" {
+		t.Errorf("StateFunc(\"VPC\") = %v, want Vpc", got)
+	}
+
+	diffSuppressFunc := resourceSchema.Schema["network_type"].DiffSuppressFunc
+	if diffSuppressFunc == nil {
+		t.Fatal("network_type must define a DiffSuppressFunc")
+	}
+	if !diffSuppressFunc("network_type", "VPC", "Vpc", resourceSchema.Data(stateFromNetworkType("VPC"))) {
+		t.Error("DiffSuppressFunc must suppress case-only casing differences")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		state  string
+		config string
+	}{
+		{"canonical state, uppercase config", "Vpc", "VPC"},
+		{"canonical state, lowercase config", "Vpc", "vpc"},
+		{"uppercase state, uppercase config", "VPC", "VPC"},
+		{"uppercase state, lowercase config", "VPC", "vpc"},
+	} {
+		state := stateFromNetworkType(tc.state)
+		diff, err := resourceSchema.Diff(context.Background(), state, terraform.NewResourceConfigRaw(map[string]interface{}{
+			"file_system_id": "fs-test",
+			"network_type":   tc.config,
+		}), nil)
+		if err != nil {
+			t.Fatalf("%s: Diff failed: %v", tc.name, err)
+		}
+		if diff != nil {
+			attr, ok := diff.Attributes["network_type"]
+			if ok && (attr.RequiresNew || attr.Old != attr.New) {
+				t.Errorf("%s: network_type casing must not produce a diff, got %#v", tc.name, attr)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  map[string]interface{}
+		want string
+	}{
+		{
+			name: "canonical response",
+			raw:  map[string]interface{}{"AccessGroup": "ag-test", "NetworkType": "Vpc"},
+			want: "Vpc",
+		},
+		{
+			name: "uppercase response",
+			raw:  map[string]interface{}{"AccessGroup": "ag-test", "NetworkType": "VPC"},
+			want: "Vpc",
+		},
+		{
+			name: "missing network type",
+			raw:  map[string]interface{}{"AccessGroup": "ag-test"},
+			want: "",
+		},
+		{
+			name: "null network type",
+			raw:  map[string]interface{}{"NetworkType": nil},
+			want: "",
+		},
+	} {
+		if got := nasNetworkTypeFromObject(tc.raw); got != tc.want {
+			t.Errorf("%s: nasNetworkTypeFromObject() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
 }
 
 // Test NAS MountTarget. >>> Resource test cases, automatically generated.

@@ -88,6 +88,8 @@ The following arguments are supported:
 * `file_system_id` - (Required, ForceNew, String) The ID of the file system.
 * `network_type` - (Optional, ForceNew, Computed, String, Available since v1.208.1) Network type. Supported values:
   - `Vpc`: Virtual Private Cloud.
+
+  -> **NOTE:** The value casing is normalized to `Vpc` (case-insensitive comparison), so `vpc` or `VPC` are treated as `Vpc`.
 * `security_group_id` - (Optional, String) The ID of the security group.
 * `status` - (Optional, Computed, String) The current status of the Mount point, including Active and Inactive, can be used to mount the file system only when the status is Active.
 * `vswitch_id` - (Optional, ForceNew, Computed, String) The ID of the switch.
