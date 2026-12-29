@@ -51,6 +51,16 @@ func resourceAliCloudNasMountTarget() *schema.Resource {
 				Optional: true,
 				ForceNew: true,
 				Computed: true,
+				// Known network_type values are normalized to canonical casing
+				// ("Vpc" is the API-observed value; "Classic" is legacy
+				// normalization). A case-insensitive diff suppress keeps
+				// pre-existing non-canonical state from forcing replacement.
+				StateFunc: func(v interface{}) string {
+					return normalizeNasNetworkType(v.(string))
+				},
+				DiffSuppressFunc: func(k, old, new string, d *schema.ResourceData) bool {
+					return strings.EqualFold(old, new)
+				},
 			},
 			"security_group_id": {
 				Type:     schema.TypeString,
@@ -165,7 +175,7 @@ func resourceAliCloudNasMountTargetRead(d *schema.ResourceData, meta interface{}
 	}
 
 	d.Set("access_group_name", objectRaw["AccessGroup"])
-	d.Set("network_type", objectRaw["NetworkType"])
+	d.Set("network_type", nasNetworkTypeFromObject(objectRaw))
 	d.Set("status", objectRaw["Status"])
 	d.Set("vswitch_id", objectRaw["VswId"])
 	d.Set("vpc_id", objectRaw["VpcId"])
@@ -175,6 +185,27 @@ func resourceAliCloudNasMountTargetRead(d *schema.ResourceData, meta interface{}
 	d.Set("file_system_id", parts[0])
 
 	return nil
+}
+
+// normalizeNasNetworkType normalizes known network_type enum values to their
+// canonical casing ("Vpc", and legacy "Classic") so differently-cased configured
+// values do not diff. Unknown values are trimmed and passed through unchanged.
+func normalizeNasNetworkType(v string) string {
+	s := strings.TrimSpace(v)
+	switch strings.ToLower(s) {
+	case "vpc":
+		return "Vpc"
+	case "classic":
+		return "Classic"
+	}
+	return s
+}
+
+// nasNetworkTypeFromObject safely normalizes the NetworkType value returned by
+// the API, treating a missing or non-string value as empty.
+func nasNetworkTypeFromObject(objectRaw map[string]interface{}) string {
+	v, _ := objectRaw["NetworkType"].(string)
+	return normalizeNasNetworkType(v)
 }
 
 func resourceAliCloudNasMountTargetUpdate(d *schema.ResourceData, meta interface{}) error {
