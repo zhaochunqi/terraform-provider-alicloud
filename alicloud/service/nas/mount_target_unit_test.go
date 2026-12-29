@@ -1,6 +1,7 @@
 package nas
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"reflect"
@@ -391,6 +392,111 @@ func TestUnitAlicloudNASMountTarget(t *testing.T) {
 		patcheDorequest.Reset()
 		assert.NotNil(t, err)
 	})
+}
+
+// TestUnitAlicloudNASMountTargetAccessGroupDefault verifies access_group_name
+// defaults to the built-in VPC group when omitted or empty.
+func TestUnitAlicloudNASMountTargetAccessGroupDefault(t *testing.T) {
+	resourceSchema := resourceAliCloudNasMountTarget()
+	if err := resourceSchema.InternalValidate(nil, true); err != nil {
+		t.Fatalf("resource schema failed validation: %v", err)
+	}
+	accessGroupSchema := resourceSchema.Schema["access_group_name"]
+	if got := accessGroupSchema.Default; got != defaultNasMountTargetAccessGroupName {
+		t.Fatalf("access_group_name Default = %v, want %s", got, defaultNasMountTargetAccessGroupName)
+	}
+	if !accessGroupSchema.Optional || accessGroupSchema.Computed {
+		t.Fatalf("access_group_name should be Optional with Default, got Optional=%v Computed=%v", accessGroupSchema.Optional, accessGroupSchema.Computed)
+	}
+	if got := accessGroupSchema.StateFunc(""); got != defaultNasMountTargetAccessGroupName {
+		t.Fatalf("access_group_name StateFunc(empty) = %q, want %s", got, defaultNasMountTargetAccessGroupName)
+	}
+
+	config := func(accessGroup *string) map[string]interface{} {
+		raw := map[string]interface{}{
+			"file_system_id": "fs-test",
+			"network_type":   "Vpc",
+		}
+		if accessGroup != nil {
+			raw["access_group_name"] = *accessGroup
+		}
+		return raw
+	}
+	state := func(accessGroup string) *terraform.InstanceState {
+		attrs := map[string]string{
+			"id":             "fs-test:mt-test",
+			"file_system_id": "fs-test",
+			"network_type":   "Vpc",
+		}
+		if accessGroup != "" {
+			attrs["access_group_name"] = accessGroup
+		}
+		return &terraform.InstanceState{ID: "fs-test:mt-test", Attributes: attrs}
+	}
+	accessGroupDiff := func(t *testing.T, s *terraform.InstanceState, raw map[string]interface{}) *terraform.ResourceAttrDiff {
+		t.Helper()
+		diff, err := resourceSchema.Diff(context.Background(), s, terraform.NewResourceConfigRaw(raw), nil)
+		if err != nil {
+			t.Fatalf("Diff failed: %v", err)
+		}
+		if diff == nil {
+			return nil
+		}
+		return diff.Attributes["access_group_name"]
+	}
+
+	// Omitting access_group_name on a legacy state produces a one-time
+	// in-place update to the built-in group.
+	attr := accessGroupDiff(t, state(""), config(nil))
+	if attr == nil || attr.New != defaultNasMountTargetAccessGroupName || attr.RequiresNew {
+		t.Fatalf("omitted access_group_name diff = %#v, want in-place update to %s", attr, defaultNasMountTargetAccessGroupName)
+	}
+
+	// An explicit value overrides the default.
+	customGroup := "custom-group"
+	attr = accessGroupDiff(t, nil, config(&customGroup))
+	if attr == nil || attr.New != customGroup {
+		t.Fatalf("explicit access_group_name diff = %#v, want %s", attr, customGroup)
+	}
+
+	// An explicit empty string resolves to the default instead of being sent
+	// to the API as an empty AccessGroupName.
+	emptyGroup := ""
+	attr = accessGroupDiff(t, nil, config(&emptyGroup))
+	if attr == nil || attr.New != defaultNasMountTargetAccessGroupName {
+		t.Fatalf("empty access_group_name diff = %#v, want %s", attr, defaultNasMountTargetAccessGroupName)
+	}
+
+	// Once state matches the default, omitting the attribute or setting an
+	// empty string produces no drift.
+	if attr = accessGroupDiff(t, state(defaultNasMountTargetAccessGroupName), config(nil)); attr != nil {
+		t.Fatalf("expected no access_group_name diff for converged default state, got %#v", attr)
+	}
+	if attr = accessGroupDiff(t, state(defaultNasMountTargetAccessGroupName), config(&emptyGroup)); attr != nil {
+		t.Fatalf("expected empty string to resolve to default without drift, got %#v", attr)
+	}
+
+	// A legacy custom group with omitted config plans an in-place update to
+	// the default group.
+	attr = accessGroupDiff(t, state("custom-group"), config(nil))
+	if attr == nil || attr.Old != "custom-group" || attr.New != defaultNasMountTargetAccessGroupName || attr.RequiresNew {
+		t.Fatalf("legacy custom access_group_name diff = %#v, want in-place update to %s", attr, defaultNasMountTargetAccessGroupName)
+	}
+
+	// The request builder falls back to the default when the attribute is empty.
+	d, _ := schema.InternalMap(resourceSchema.Schema).Data(nil, nil)
+	if err := d.Set("access_group_name", ""); err != nil {
+		t.Fatalf("setting access_group_name failed: %v", err)
+	}
+	if got := nasMountTargetAccessGroupName(d); got != defaultNasMountTargetAccessGroupName {
+		t.Fatalf("nasMountTargetAccessGroupName(empty) = %v, want %s", got, defaultNasMountTargetAccessGroupName)
+	}
+	if err := d.Set("access_group_name", customGroup); err != nil {
+		t.Fatalf("setting access_group_name failed: %v", err)
+	}
+	if got := nasMountTargetAccessGroupName(d); got != customGroup {
+		t.Fatalf("nasMountTargetAccessGroupName(custom) = %v, want %s", got, customGroup)
+	}
 }
 
 // Test NAS MountTarget. >>> Resource test cases, automatically generated.

@@ -14,6 +14,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
+const defaultNasMountTargetAccessGroupName = "DEFAULT_VPC_GROUP_NAME"
+
 func resourceAliCloudNasMountTarget() *schema.Resource {
 	return &schema.Resource{
 		Create: resourceAliCloudNasMountTargetCreate,
@@ -32,6 +34,16 @@ func resourceAliCloudNasMountTarget() *schema.Resource {
 			"access_group_name": {
 				Type:     schema.TypeString,
 				Optional: true,
+				// The NAS API rejects an empty AccessGroupName for standard/extreme
+				// mount targets (MissingParameter.AccessGroupName); the console
+				// defaults to the built-in DEFAULT_VPC_GROUP_NAME group.
+				Default: defaultNasMountTargetAccessGroupName,
+				StateFunc: func(v interface{}) string {
+					if s, ok := v.(string); !ok || s == "" {
+						return defaultNasMountTargetAccessGroupName
+					}
+					return v.(string)
+				},
 			},
 			"dual_stack": {
 				Type:     schema.TypeBool,
@@ -77,6 +89,15 @@ func resourceAliCloudNasMountTarget() *schema.Resource {
 	}
 }
 
+// nasMountTargetAccessGroupName returns the configured permission group, or
+// the built-in VPC group when the attribute is empty.
+func nasMountTargetAccessGroupName(d *schema.ResourceData) interface{} {
+	if v, ok := d.GetOk("access_group_name"); ok {
+		return v
+	}
+	return defaultNasMountTargetAccessGroupName
+}
+
 func resourceAliCloudNasMountTargetCreate(d *schema.ResourceData, meta interface{}) error {
 
 	client := meta.(*client.AliyunClient)
@@ -97,7 +118,7 @@ func resourceAliCloudNasMountTargetCreate(d *schema.ResourceData, meta interface
 	if v, ok := d.GetOk("vpc_id"); ok {
 		request["VpcId"] = v
 	}
-	request["AccessGroupName"] = d.Get("access_group_name")
+	request["AccessGroupName"] = nasMountTargetAccessGroupName(d)
 	if v, ok := d.GetOk("security_group_id"); ok {
 		request["SecurityGroupId"] = v
 	}
@@ -195,7 +216,7 @@ func resourceAliCloudNasMountTargetUpdate(d *schema.ResourceData, meta interface
 	if !d.IsNewResource() && d.HasChange("access_group_name") {
 		update = true
 	}
-	request["AccessGroupName"] = d.Get("access_group_name")
+	request["AccessGroupName"] = nasMountTargetAccessGroupName(d)
 	if d.HasChange("status") {
 		update = true
 		request["Status"] = d.Get("status")
