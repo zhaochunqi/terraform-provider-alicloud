@@ -964,8 +964,6 @@ The following arguments are supported:
 * `unschedulable` - (Optional, Bool) Whether the node after expansion can be scheduled.
 * `update_nodes` - (Optional, Bool) Synchronously update node labels and taints.
 
-  -> **NOTE:** This parameter only applies during resource update. If modified in isolation without other property changes, Terraform will not trigger any action.
-
 * `upgrade_policy` - (Optional, Set, Available since v1.269.0) Configuration block for node pool upgrade operations. This is a transient parameter that triggers node pool upgrades when specified. Once the upgrade completes, this block should be removed from your configuration to prevent unintended re-upgrades on subsequent applies. See [`upgrade_policy`](#upgrade_policy) below.
 
   -> **NOTE:** This parameter only applies during resource update.

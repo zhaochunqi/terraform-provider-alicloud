@@ -3272,6 +3272,9 @@ func resourceAckNodepoolUpdate(d *schema.ResourceData, meta interface{}) error {
 	if v, ok := d.GetOkExists("update_nodes"); ok {
 		request["update_nodes"] = v
 	}
+	if d.HasChange("update_nodes") {
+		update = true
+	}
 	if _, exist := d.GetOk("desired_size"); !exist && d.HasChange("node_count") {
 		oldV, newV := d.GetChange("node_count")
 		oldValue, ok := oldV.(int)

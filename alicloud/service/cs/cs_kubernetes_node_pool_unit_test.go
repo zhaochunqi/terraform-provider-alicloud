@@ -3,8 +3,15 @@ package cs
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/aliyun/credentials-go/credentials"
+	"github.com/aliyun/terraform-provider-alicloud/alicloud/client"
+	"github.com/aliyun/terraform-provider-alicloud/alicloud/client/config"
 	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
@@ -587,4 +594,252 @@ func TestUnitNodePoolAutoRepairPolicySchema(t *testing.T) {
 	assert.Contains(t, policy["restart_node"].Deprecated, "2.3.0")
 	assert.Contains(t, policy["restart_node"].Deprecated, builtinRepairPolicyRestartNode)
 	assert.Contains(t, policy["restart_node"].Deprecated, builtinRepairPolicyWithoutReboots)
+}
+
+type nodepoolUnitRequest struct {
+	method string
+	path   string
+	body   map[string]interface{}
+}
+
+func newNodepoolUpdateTestClient(t *testing.T, requests *[]nodepoolUnitRequest) *client.AliyunClient {
+	t.Helper()
+	for _, name := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"} {
+		t.Setenv(name, "")
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := map[string]interface{}{}
+		if r.Body != nil {
+			decoder := json.NewDecoder(r.Body)
+			decoder.UseNumber()
+			_ = decoder.Decode(&body)
+		}
+		*requests = append(*requests, nodepoolUnitRequest{method: r.Method, path: r.URL.Path, body: body})
+		w.Header().Set("Content-Type", "application/json")
+		// Return successful responses so an update is never short-circuited and
+		// subsequent requests (such as duplicated calls) are still recorded.
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/tasks/"):
+			_, _ = w.Write([]byte(`{"state":"success"}`))
+		case r.Method == http.MethodPut || r.Method == http.MethodPost:
+			_, _ = w.Write([]byte(`{"task_id":"task-unit-test"}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	cred, err := credentials.NewCredential(new(credentials.Config).
+		SetType("access_key").
+		SetAccessKeyId("test-access-key").
+		SetAccessKeySecret("test-access-secret"))
+	require.NoError(t, err)
+
+	endpoints := new(sync.Map)
+	endpoints.Store("cs", strings.TrimPrefix(server.URL, "http://"))
+	c, err := client.NewClient(&config.Config{
+		Region:               config.Region("cn-hangzhou"),
+		RegionId:             "cn-hangzhou",
+		Protocol:             "HTTP",
+		AccessKey:            "test-access-key",
+		SecretKey:            "test-access-secret",
+		Credential:           cred,
+		Endpoints:            endpoints,
+		SignVersion:          new(sync.Map),
+		AccountType:          "Domestic",
+		SkipRegionValidation: true,
+		ClientReadTimeout:    2000,
+		ClientConnectTimeout: 2000,
+	})
+	require.NoError(t, err)
+	return c
+}
+
+func newNodepoolUpdateTestData(t *testing.T, stateAttrs map[string]string, diffAttrs map[string]*terraform.ResourceAttrDiff) *schema.ResourceData {
+	t.Helper()
+	stateAttrs["id"] = "c-fake:np-test"
+	state := &terraform.InstanceState{ID: "c-fake:np-test", Attributes: stateAttrs}
+	diff := &terraform.InstanceDiff{Attributes: diffAttrs}
+	data, err := schema.InternalMap(ResourceAckNodepool().Schema).Data(state, diff)
+	require.NoError(t, err)
+	return data
+}
+
+func findNodepoolUnitRequest(requests []nodepoolUnitRequest, method, path string) *nodepoolUnitRequest {
+	for i := range requests {
+		if requests[i].method == method && requests[i].path == path {
+			return &requests[i]
+		}
+	}
+	return nil
+}
+
+func nodepoolUnitMutatingRequests(requests []nodepoolUnitRequest) []nodepoolUnitRequest {
+	var mutating []nodepoolUnitRequest
+	for _, req := range requests {
+		if req.method == http.MethodPut || req.method == http.MethodPost {
+			mutating = append(mutating, req)
+		}
+	}
+	return mutating
+}
+
+// TestUnitNodepoolUpdateSendsUpdateNodes covers a false->true change to update_nodes
+// alone: the value is written into the nodepool PUT request, so that PUT must actually
+// be sent instead of being skipped because the update flag stayed false.
+func TestUnitNodepoolUpdateSendsUpdateNodes(t *testing.T) {
+	var requests []nodepoolUnitRequest
+	c := newNodepoolUpdateTestClient(t, &requests)
+	d := newNodepoolUpdateTestData(t, map[string]string{
+		"update_nodes": "false",
+	}, map[string]*terraform.ResourceAttrDiff{
+		"update_nodes": {Old: "false", New: "true"},
+	})
+
+	require.NoError(t, resourceAckNodepoolUpdate(d, c))
+
+	mutating := nodepoolUnitMutatingRequests(requests)
+	require.Len(t, mutating, 1, "expected only the nodepool PUT for update_nodes change, got %+v", mutating)
+	assert.Equal(t, http.MethodPut, mutating[0].method)
+	assert.Equal(t, "/clusters/c-fake/nodepools/np-test", mutating[0].path)
+	assert.Equal(t, true, mutating[0].body["update_nodes"])
+}
+
+// TestUnitNodepoolUpdateSendsUpdateNodesFalseAndRemoved covers update_nodes transitions
+// to false (true->false) and to removed (true->removed): both still send the nodepool
+// PUT with update_nodes false.
+func TestUnitNodepoolUpdateSendsUpdateNodesFalseAndRemoved(t *testing.T) {
+	tests := []struct {
+		name string
+		diff *terraform.ResourceAttrDiff
+	}{
+		{
+			name: "true to false",
+			diff: &terraform.ResourceAttrDiff{Old: "true", New: "false"},
+		},
+		{
+			name: "true to removed",
+			diff: &terraform.ResourceAttrDiff{Old: "true", New: "false", NewRemoved: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests []nodepoolUnitRequest
+			c := newNodepoolUpdateTestClient(t, &requests)
+			d := newNodepoolUpdateTestData(t, map[string]string{
+				"update_nodes": "true",
+			}, map[string]*terraform.ResourceAttrDiff{
+				"update_nodes": tt.diff,
+			})
+
+			require.NoError(t, resourceAckNodepoolUpdate(d, c))
+
+			mutating := nodepoolUnitMutatingRequests(requests)
+			require.Len(t, mutating, 1, "expected only the nodepool PUT for update_nodes change, got %+v", mutating)
+			assert.Equal(t, http.MethodPut, mutating[0].method)
+			assert.Equal(t, "/clusters/c-fake/nodepools/np-test", mutating[0].path)
+			assert.Equal(t, false, mutating[0].body["update_nodes"])
+		})
+	}
+}
+
+// TestUnitNodepoolUpdateRollingPolicyOnlySendsNoUpdateRequest covers rolling_policy
+// edits in isolation. rolling_policy is a per-request modifier, so adding, removing or
+// editing the block must not synthesize a nodepool PUT, node_config PUT or upgrade POST.
+func TestUnitNodepoolUpdateRollingPolicyOnlySendsNoUpdateRequest(t *testing.T) {
+	tests := []struct {
+		name       string
+		stateAttrs map[string]string
+		diffAttrs  map[string]*terraform.ResourceAttrDiff
+	}{
+		{
+			name: "field edit max_parallelism",
+			stateAttrs: map[string]string{
+				"rolling_policy.#":                 "1",
+				"rolling_policy.0.max_parallelism": "1",
+				"rolling_policy.0.pause_policy":    "FirstBatch",
+			},
+			diffAttrs: map[string]*terraform.ResourceAttrDiff{
+				"rolling_policy.0.max_parallelism": {Old: "1", New: "2"},
+			},
+		},
+		{
+			name: "field edit pause_policy",
+			stateAttrs: map[string]string{
+				"rolling_policy.#":                 "1",
+				"rolling_policy.0.max_parallelism": "1",
+				"rolling_policy.0.pause_policy":    "FirstBatch",
+			},
+			diffAttrs: map[string]*terraform.ResourceAttrDiff{
+				"rolling_policy.0.pause_policy": {Old: "FirstBatch", New: "EveryBatch"},
+			},
+		},
+		{
+			name: "block removal",
+			stateAttrs: map[string]string{
+				"rolling_policy.#":                 "1",
+				"rolling_policy.0.max_parallelism": "1",
+				"rolling_policy.0.pause_policy":    "FirstBatch",
+			},
+			diffAttrs: map[string]*terraform.ResourceAttrDiff{
+				"rolling_policy.#":                 {Old: "1", New: "0"},
+				"rolling_policy.0.max_parallelism": {Old: "1", New: "0", NewRemoved: true},
+				"rolling_policy.0.pause_policy":    {Old: "FirstBatch", New: "", NewRemoved: true},
+			},
+		},
+		{
+			name:       "block addition with pause_policy only",
+			stateAttrs: map[string]string{},
+			diffAttrs: map[string]*terraform.ResourceAttrDiff{
+				"rolling_policy.#":              {Old: "0", New: "1"},
+				"rolling_policy.0.pause_policy": {Old: "", New: "NotPause"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests []nodepoolUnitRequest
+			c := newNodepoolUpdateTestClient(t, &requests)
+			d := newNodepoolUpdateTestData(t, tt.stateAttrs, tt.diffAttrs)
+
+			require.NoError(t, resourceAckNodepoolUpdate(d, c))
+
+			assert.Empty(t, nodepoolUnitMutatingRequests(requests), "rolling_policy-only change must not send PUT/POST")
+		})
+	}
+}
+
+// TestUnitNodepoolUpdateKubeletWithRollingPolicy sends one node_config PUT carrying both
+// kubelet_config and rolling_policy, and must not also send an upgrade POST.
+func TestUnitNodepoolUpdateKubeletWithRollingPolicy(t *testing.T) {
+	var requests []nodepoolUnitRequest
+	c := newNodepoolUpdateTestClient(t, &requests)
+	d := newNodepoolUpdateTestData(t, map[string]string{
+		"kubelet_configuration.#":          "1",
+		"kubelet_configuration.0.max_pods": "100",
+		"rolling_policy.#":                 "1",
+		"rolling_policy.0.max_parallelism": "1",
+		"rolling_policy.0.pause_policy":    "FirstBatch",
+	}, map[string]*terraform.ResourceAttrDiff{
+		"kubelet_configuration.0.max_pods": {Old: "100", New: "200"},
+		"rolling_policy.0.max_parallelism": {Old: "1", New: "2"},
+		"rolling_policy.0.pause_policy":    {Old: "FirstBatch", New: "EveryBatch"},
+	})
+
+	require.NoError(t, resourceAckNodepoolUpdate(d, c))
+
+	mutating := nodepoolUnitMutatingRequests(requests)
+	require.Len(t, mutating, 1, "expected only the node_config PUT, got %+v", mutating)
+	assert.Equal(t, http.MethodPut, mutating[0].method)
+	assert.Equal(t, "/clusters/c-fake/nodepools/np-test/node_config", mutating[0].path)
+
+	kubeletConfig, ok := mutating[0].body["kubelet_config"].(map[string]interface{})
+	require.True(t, ok, "kubelet_config body = %#v", mutating[0].body["kubelet_config"])
+	assert.Equal(t, json.Number("200"), kubeletConfig["maxPods"])
+
+	rollingPolicy, ok := mutating[0].body["rolling_policy"].(map[string]interface{})
+	require.True(t, ok, "rolling_policy body = %#v", mutating[0].body["rolling_policy"])
+	assert.Equal(t, json.Number("2"), rollingPolicy["max_parallelism"])
+
+	assert.Nil(t, findNodepoolUnitRequest(requests, http.MethodPost, "/clusters/c-fake/nodepools/np-test/upgrade"))
 }
