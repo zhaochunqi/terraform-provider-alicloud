@@ -78,7 +78,7 @@ resource "alicloud_nas_mount_target" "example" {
 
 The following arguments are supported:
 
-* `access_group_name` - (Optional, String) The name of the permission group.
+* `access_group_name` - (Optional, String) The name of the permission group. Defaults to `DEFAULT_VPC_GROUP_NAME` (the built-in VPC permission group).
 * `dual_stack` - (Optional, Bool, Available since v1.247.0) Whether to create an IPv6 mount point. Defaults to `false`. Valid values:
   - `true`: create
   - `false`: not created
