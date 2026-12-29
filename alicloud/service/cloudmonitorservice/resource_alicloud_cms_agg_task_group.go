@@ -41,9 +41,6 @@ func resourceAliCloudCmsAggTaskGroup() *schema.Resource {
 					return yaml
 				},
 				DiffSuppressFunc: func(k, old, new string, d *schema.ResourceData) bool {
-					if d.Get("cron_expr").(string) != "" {
-						return d.Id() != ""
-					}
 					equal, _ := helper.CompareYamlTemplateAreEquivalent(old, new)
 					return equal
 				},
